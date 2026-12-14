@@ -7,7 +7,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart';
 
 const _writeAccess = 2;
-const _bundleIdentifier = 'com.follow.clash';
+const _bundleIdentifier = 'com.follow.flclashx.you';
 
 final _access = DynamicLibrary.process()
     .lookupFunction<

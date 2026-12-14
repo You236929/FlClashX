@@ -223,7 +223,7 @@ class AppUpdater {
 
   MacosAppUpdate? _macosUpdater() {
     if (!Platform.isMacOS ||
-        globalState.packageInfo.packageName != 'com.follow.clash') {
+        globalState.packageInfo.packageName != 'com.follow.flclashx.you') {
       return null;
     }
     final bundle = appBundleOf(Platform.resolvedExecutable);

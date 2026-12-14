@@ -4,9 +4,11 @@ import 'package:fl_clash/common/macos_update.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
+const acceptedBundleId = 'com.follow.flclashx.you';
+
 void main() {
   for (final (bundleId, accepted) in [
-    ('com.follow.clash', true),
+    (acceptedBundleId, true),
     ('com.example.other', false),
   ]) {
     test('macOS staging checks the bundle identifier $bundleId', () async {
@@ -30,7 +32,7 @@ void main() {
           if (tool == 'ditto') await Directory(args.last).create();
           final installedPlist = p.join(bundle, 'Contents', 'Info.plist');
           final output = tool == 'plutil'
-              ? (args.last == installedPlist ? 'com.follow.clash' : bundleId)
+              ? (args.last == installedPlist ? acceptedBundleId : bundleId)
               : '';
           return ProcessResult(1, 0, output, '');
         },
