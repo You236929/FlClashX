@@ -306,7 +306,8 @@ jobs:
           raw = os.environ.get("INPUT_TAG_NAME", "").strip()
           tag = raw[1:] if raw[:1] in ("v", "V") else raw
           if not tag:
-              tag = f"{version}-build{build}" if build else version
+              # Release 标签只取版本号（v0.9.5），构建号不进 tag。
+              tag = version
 
           meta = {"tag": tag, "version": version, "build": build}
           out_dir = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "release-meta"
@@ -488,6 +489,29 @@ jobs:
           set -o pipefail
           log="build-verbose-${{ matrix.abi }}.log"
           : > "$log"
+
+          # setup.dart 拼 --flutter-build-args 时只带 verbose / env.json / split-per-abi，
+          # 没有透传额外参数的口子，所以在这里给这行补上混淆与符号目录（只影响本次 CI 的
+          # 工作区，不改仓库源码；上游若改了这行会直接报错，不会静默产出未混淆的包）。
+          python3 - <<'PY'
+          import os
+          import pathlib
+
+          abi = os.environ["CI_TARGET_ABI"]
+          path = pathlib.Path("setup.dart")
+          source = path.read_text()
+          anchor = "    flutterBuildArgs.add('split-per-abi');"
+          if source.count(anchor) != 1:
+              raise SystemExit("setup.dart 里找不到 split-per-abi 注入点，CI 需要同步更新")
+          extra = (
+              anchor
+              + "\n    flutterBuildArgs.add('obfuscate');"
+              + f"\n    flutterBuildArgs.add('split-debug-info=build/symbols-android-split/{abi}');"
+          )
+          path.write_text(source.replace(anchor, extra))
+          print(f"已为 {abi} 注入 --obfuscate / --split-debug-info=build/symbols-android-split/{abi}")
+          PY
+
           dart setup.dart android \
             --arch ${{ matrix.arch }} \
             --env stable \
@@ -558,6 +582,16 @@ jobs:
             mv -f "$f" "dist/FlClashX-${ver}-${{ matrix.abi }}${suffix}.apk"
           done
           ls -lh dist/*.apk
+
+      # 混淆后的符号表：不进 Release，只留一份 artifact 方便回查崩溃栈。
+      - name: 上传混淆符号表
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbols-android-${{ matrix.abi }}
+          path: build/symbols-android-split/${{ matrix.abi }}
+          if-no-files-found: warn
+          retention-days: 7
 
       # Gradle 缓存里有一半是每次都能重新生成的临时状态（daemon、native 库、
       # journal、workers），它们让缓存体积涨到 2 GB，却对下次构建没有帮助。

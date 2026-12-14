@@ -159,7 +159,8 @@ jobs:
                       if match:
                           version, build = match.group(1), match.group(2) or ""
                       break
-          print(f"{version}-build{build}" if build else version)
+          # 版本号即 Release 标签（v0.9.5），构建号不进 tag。
+          print(version)
           PY
           )
           echo "tag=$tag"
