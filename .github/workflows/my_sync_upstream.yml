@@ -1,0 +1,192 @@
+name: Sync Upstream Main
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  push:
+    # 只在主线分支上跑：任何临时分支的推送都不该动 main / 发版
+    branches:
+      - main
+    paths:
+      - ".github/workflows/my_sync_upstream.yml"
+  schedule:
+    - cron: "20 * * * *"
+  workflow_dispatch:
+  watch:
+    types: [started]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # 上游仓库：默认同步父仓库，可用仓库变量 UPSTREAM_REPO 覆盖（owner/repo）。
+  UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'Ive4/FlClashX' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # 自定义 token 优先：配置 secrets.MY_GITHUB_TOKEN（或 GH_PAT / SYNC_GITHUB_TOKEN）即用它，
+    # 未配置时回落到仓库默认的 GITHUB_TOKEN。自定义 token 需要 repo(contents: write) + workflow 权限。
+    steps:
+      - name: Checkout current repo code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          token: ${{ secrets.MY_GITHUB_TOKEN || secrets.GH_PAT || secrets.SYNC_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "${{ github.repository_owner }}"
+          git config --global user.email "${{ github.repository_owner }}@users.noreply.github.com"
+
+      # ====================== 只取上游主分支 ======================
+      # 本工作流只同步上游的默认分支（主分支），不碰上游的任何其它分支：
+      # 其它分支属于上游自己的开发线，拉进来只会让本仓库的主线变脏。
+      - name: Add upstream remote and fetch its main branch only
+        id: upstream
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+          main="$(git ls-remote --symref upstream HEAD | awk '{print $2}' | sed 's|^refs/heads/||' | head -1)"
+          [ -n "$main" ] || main=main
+          echo "上游 ${UPSTREAM_REPO} 主分支: $main"
+
+          git fetch --prune upstream "+refs/heads/${main}:refs/remotes/upstream/${main}"
+          git remote set-head upstream -a >/dev/null 2>&1 || true
+          echo "branch=$main" >> "$GITHUB_OUTPUT"
+          echo "同步的上游分支: $main @ $(git rev-parse --short "upstream/${main}")"
+
+      # ====================== 上游镜像分支 ======================
+      # `upstream` 是上游主分支的原样副本：不带本仓库任何提交、任何修改，
+      # 只随上游推进。用来对照 diff、取上游原文件，或给外部工具一个稳定的
+      # "纯上游"引用。它是派生数据，所以每次都强推覆盖，不做合并。
+      - name: Mirror upstream main into the `upstream` branch
+        run: |
+          set -euo pipefail
+          UB="${{ steps.upstream.outputs.branch }}"
+          git push --force origin "refs/remotes/upstream/${UB}:refs/heads/upstream"
+          echo "upstream 分支已对齐上游 ${UB}（$(git rev-parse --short "upstream/${UB}")）"
+        env:
+          GITHUB_TOKEN: ${{ secrets.MY_GITHUB_TOKEN || secrets.GH_PAT || secrets.SYNC_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Check for updates
+        id: check_update
+        run: |
+          set -euo pipefail
+          # 本地 main 严格对齐 origin/main 最新，作为合并/push 的干净基线
+          git fetch --prune origin main
+          git checkout -B main origin/main
+
+          BEHIND=$(git rev-list --count "HEAD..upstream/${{ steps.upstream.outputs.branch }}")
+          echo "behind_commits=$BEHIND"
+
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "当前分支已包含上游最新提交，无更新"
+            exit 0
+          fi
+
+          echo "has_update=true" >> "$GITHUB_OUTPUT"
+          echo "上游有 $BEHIND 个新提交待同步"
+
+      # ====================== 合并上游主分支，CI 永远保留本仓库的 ======================
+      # 不用 reset --hard：本仓库是保留自身增强的 fork，reset 会整片抹掉增强代码。
+      # 先做常规 merge；若与增强冲突，则回滚后用 -X ours 重来（冲突处留本仓库版本），
+      # 并把两份 my*.yml 原样放回、amend 进合并提交。
+      - name: Merge upstream main and restore CI
+        if: ${{ steps.check_update.outputs.has_update == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          UB="${{ steps.upstream.outputs.branch }}"
+          TARGET="upstream/${UB}"
+          tmp=/tmp/my-sync
+          rm -rf "$tmp"; mkdir -p "$tmp"
+          cp .github/workflows/my-test-build.yml .github/workflows/my_sync_upstream.yml "$tmp"/
+
+          msg="chore: sync ${UPSTREAM_REPO} ${UB} at $(git rev-parse --short "$TARGET")"
+          if ! git merge --no-ff -m "$msg" "$TARGET"; then
+            echo "::warning::与上游合并存在冲突，回滚后用 -X ours 重做（冲突处保留本仓库版本）"
+            git merge --abort 2>/dev/null || true
+            git merge --no-ff -X ours -m "$msg" "$TARGET"
+            echo "::warning::已按 -X ours 合并，下列路径保留了本仓库版本："
+            git show --stat --oneline HEAD | sed 's/^/   /'
+          fi
+
+          # 本 fork 自己的两个工作流：合并之后必须还是本仓库的版本。
+          mkdir -p .github/workflows
+          cp "$tmp"/*.yml .github/workflows/
+          git add .github/workflows/my-test-build.yml .github/workflows/my_sync_upstream.yml
+          if git diff --cached --quiet; then
+            echo "::notice::CI 与上游一致，无需回填"
+          else
+            git commit --amend --no-edit
+            echo "::notice::已把 my*.yml 回填进合并提交"
+          fi
+
+          git log --oneline -3
+
+      - name: Push merged main to origin
+        if: ${{ steps.check_update.outputs.has_update == 'true' }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+        env:
+          GITHUB_TOKEN: ${{ secrets.MY_GITHUB_TOKEN || secrets.GH_PAT || secrets.SYNC_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      # ====================== 计算 Release Tag ======================
+      - name: Compute release tag
+        id: compute_tag
+        if: ${{ steps.check_update.outputs.has_update == 'true' }}
+        run: |
+          set -euo pipefail
+          # 版本的唯一来源是 pubspec.yaml（`version: 0.9.5+2026112901`）。
+          tag=$(python3 - <<'PY'
+          import re
+
+          version, build = "", ""
+          with open("pubspec.yaml", encoding="utf-8") as file:
+              for line in file:
+                  if line.startswith("version:"):
+                      text = line.split(":", 1)[1].strip()
+                      match = re.match(r"^([0-9][0-9A-Za-z.\-]*?)(?:\+([0-9]+))?$", text)
+                      if match:
+                          version, build = match.group(1), match.group(2) or ""
+                      break
+          print(f"{version}-build{build}" if build else version)
+          PY
+          )
+          echo "tag=$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # ====================== 通过 workflow_dispatch 触发 my-test-build ======================
+      - name: Trigger my-test-build with tag_name
+        if: ${{ steps.check_update.outputs.has_update == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.MY_GITHUB_TOKEN || secrets.GH_PAT || secrets.SYNC_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.compute_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "dispatch workflow my-test-build.yml with tag_name=$TAG_NAME"
+          gh api \
+            --method POST \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${REPO}/actions/workflows/my-test-build.yml/dispatches" \
+            --input - <<EOF
+          {"ref":"main","inputs":{"tag_name":"${TAG_NAME}"}}
+          EOF
+
+      - name: Delete old workflow runs
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.MY_GITHUB_TOKEN || secrets.GH_PAT || secrets.SYNC_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 3

@@ -1,0 +1,734 @@
+name: my-test-build
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "发布 Release 的 Tag（留空则读取 pubspec.yaml 的版本）"
+        required: false
+      ssh:
+        description: "SSH connection to Actions"
+        required: false
+        default: "false"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - ".github/**"
+      - "!.github/workflows/my-test-build.yml"
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.47.6'
+  GO_VERSION: '1.27.1'
+  NDK_VERSION: r28c
+  # setup.dart 会把这一项写进 env.json，更新检查只指向本仓库的 Release。
+  FLCLASHX_UPDATE_REPOSITORY: ${{ github.repository }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 构建时间的唯一来源：release job 用它算总耗时。
+  build_clock:
+    runs-on: ubuntu-latest
+    outputs:
+      started_at: ${{ steps.now.outputs.started_at }}
+    steps:
+      - name: 记录构建开始时间
+        id: now
+        run: echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  build-android:
+    runs-on: ubuntu-latest
+    needs: build_clock
+    # 三个 ABI 各一个 job 并行打：每个 job 只让 gradle 编一个架构，
+    # 墙钟时间从「三份 AOT + 三份打包」压成「一份 AOT + 一份打包」。
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            arch: arm
+          - abi: arm64-v8a
+            arch: arm64
+          - abi: x86_64
+            arch: amd64
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: 签出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 需要完整历史才能 merge 其他分支
+          submodules: recursive
+
+        # ============ 合并其他所有分支（失败跳过，不中断；.github 一律保留当前分支） ============
+      - name: 合并其他所有分支
+        continue-on-error: true
+        shell: bash
+        env:
+          BUILD_STARTED_AT: ${{ needs.build_clock.outputs.started_at }}
+        run: |
+            set +e   # 显式忽略任何命令失败，保证脚本继续
+            BUILD_STARTED_AT="${BUILD_STARTED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+            SUMMARY_FILE="${RUNNER_TEMP:-/tmp}/merge-summary.json"
+            git config --global user.name "${{ github.repository_owner }}"
+            git config --global user.email "${{ github.repository_owner }}@users.noreply.github.com"
+            CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+            echo "当前分支: $CURRENT_BRANCH"
+
+            # 获取所有远端分支（去掉 origin/ 前缀，排除 HEAD 指针）
+            BRANCHES=$(git branch -r \
+              | sed 's/^[[:space:]]*//' \
+              | grep -v '\->' \
+              | grep -v "^origin/${CURRENT_BRANCH}$" \
+              | sed 's|^origin/||' \
+              | sort -u)
+
+            # 备份/清理用的分支不参与合并：以 RM- DEL- DELETE- REMOVE- 开头的
+            # 一律跳过（大小写不敏感），它们的改动是待删除的旧内容。
+            # 记录按命名规则忽略掉的分支，最后一起输出，避免"悄悄不合并"
+            IGNORED=$(printf '%s\n' "$BRANCHES" | grep -Ei '^(rm-|del-|delete-|remove-)' || true)
+            BRANCHES=$(printf '%s\n' "$BRANCHES" \
+              | grep -Eiv '^(rm-|del-|delete-|remove-)' \
+              | sed '/^$/d')
+
+            echo "候选分支（已排除当前分支与 RM-/DEL-/DELETE-/REMOVE- 备份分支）:"
+            printf '%s\n' $BRANCHES | sed 's/^/   - /'
+            FAILED=()
+            SUCCESS=()
+            SKIPPED=()
+            IGNORED_ARR=()
+            declare -A NOTES=()
+            if [ -n "$IGNORED" ]; then
+              echo "ℹ️ 按命名规则忽略的分支（不参与合并）:"
+              printf '   - %s\n' $IGNORED
+              mapfile -t IGNORED_ARR <<< "$IGNORED"
+            fi
+
+            # 分支分叉之后的第一个说明：分叉点之后最早的、非 ci 提交的标题。
+            # 用 --reverse 取最早一条，ci 提交（ci: / ci(...) / [ci] / Revert "ci…"）跳过。
+            branch_note() {
+              local branch="$1" base subject
+              base=$(git merge-base HEAD "origin/${branch}" 2>/dev/null || true)
+              if [ -z "$base" ]; then
+                printf ''
+                return
+              fi
+              subject=$(git log --reverse --format='%s' "${base}..origin/${branch}" 2>/dev/null \
+                | grep -viE '^ci([:( ]|$)|^\[ci\]|^revert "?ci' \
+                | head -1 || true)
+              printf '%s' "$subject"
+            }
+
+            notes_json() {
+              local out='{}' branch
+              for branch in "${!NOTES[@]}"; do
+                out=$(jq -c --arg k "$branch" --arg v "${NOTES[$branch]}" '. + {($k): $v}' <<< "$out")
+              done
+              printf '%s\n' "$out"
+            }
+
+            json_array() {
+              if [ "$#" -eq 0 ]; then
+                printf '[]\n'
+                return
+              fi
+              printf '%s\n' "$@" | jq -R -s 'split("\n") | map(select(length > 0)) | unique'
+            }
+
+            # 合并结果供 upload-release 汇总；即使没有候选分支也写一份空结果。
+            write_summary() {
+              jq -n \
+                --arg build_started_at "$BUILD_STARTED_AT" \
+                --arg finished_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --argjson success "$(json_array "${SUCCESS[@]}")" \
+                --argjson failed "$(json_array "${FAILED[@]}")" \
+                --argjson skipped "$(json_array "${SKIPPED[@]}" "${IGNORED_ARR[@]}")" \
+                --argjson notes "$(notes_json)" \
+                '{build_started_at: $build_started_at, finished_at: $finished_at,
+                  success: $success, failed: $failed, skipped: $skipped, notes: $notes}' > "$SUMMARY_FILE"
+            }
+
+            if [ -z "$BRANCHES" ]; then
+              echo "⚠️ 未发现其他远端分支，跳过"
+              write_summary
+              exit 0
+            fi
+
+            # 合并其他分支时，这些路径保留当前分支的版本：
+            # .github 是 workflow，docs 是文档，fixtures 是测试样本，
+            # test/ 是任意层级的测试代码，.monkeycode/ 是本地工具目录，
+            # 任意层级的 *.md（README.md、PULL_REQUEST.md 之类）是仓库自己的说明，
+            # 都不该由别的分支带进来。
+            EXCLUDED_RE='^(.github|docs|fixtures|\.monkeycode)/'
+            TEST_RE='(^|/)test/'
+            MD_RE='\.md$'
+            KEPT_RE="${EXCLUDED_RE}|${TEST_RE}|${MD_RE}"
+
+            for BRANCH in $BRANCHES; do
+              echo "=============================================="
+              echo "尝试合并分支: $BRANCH"
+              # 分叉点要在合并之前取，合并后 HEAD 已经动了
+              NOTES["$BRANCH"]=$(branch_note "$BRANCH")
+              if [ -n "${NOTES[$BRANCH]}" ]; then
+                echo "   说明: ${NOTES[$BRANCH]}"
+              fi
+
+              # --no-ff --no-commit：先合到工作区不提交，好把排除的路径换回当前分支再提交
+              if ! git merge --no-ff --no-commit -m "chore: merge origin/${BRANCH} into ${CURRENT_BRANCH}" "origin/${BRANCH}"; then
+                CONFLICTS=$(git diff --name-only --diff-filter=U)
+                if [ -z "$CONFLICTS" ]; then
+                  echo "❌ 合并失败: $BRANCH"
+                  FAILED+=("$BRANCH")
+                  git merge --abort 2>/dev/null || true
+                  git reset --hard HEAD 2>/dev/null || true
+                  continue
+                fi
+                # 冲突只在要保留的路径时仍可合并：逐个取当前分支的版本
+                OTHER_CONFLICTS=$(echo "$CONFLICTS" | grep -vE "$KEPT_RE" || true)
+                if [ -n "$OTHER_CONFLICTS" ]; then
+                  echo "❌ 合并冲突（.github、docs、fixtures、test/、.monkeycode、*.md 之外）: $BRANCH"
+                  echo "$OTHER_CONFLICTS"
+                  FAILED+=("$BRANCH")
+                  git merge --abort 2>/dev/null || true
+                  git reset --hard HEAD 2>/dev/null || true
+                  continue
+                fi
+                echo "⚠️ 冲突只在保留路径（.github、docs、fixtures、test/、.monkeycode、*.md），保留当前分支的版本"
+                while IFS= read -r KEPT_FILE; do
+                  if git checkout --ours -- "$KEPT_FILE" 2>/dev/null; then
+                    git add -- "$KEPT_FILE" 2>/dev/null || true
+                  else
+                    # 当前分支没有这个文件（被它删了，或只有对方新增）：删掉
+                    git rm -q -f -- "$KEPT_FILE" 2>/dev/null || true
+                  fi
+                done <<< "$CONFLICTS"
+              fi
+
+              # 排除 .github、docs、fixtures、test/：合并带来的改动一律回退到当前分支的版本。
+              # 逐文件回退，任一路径不存在时只跳过它，不会让整批排除失效。
+              KEPT_FILES=$(git diff --cached --name-only | grep -E "$KEPT_RE" || true)
+              if [ -n "$KEPT_FILES" ]; then
+                while IFS= read -r KEPT_FILE; do
+                  git restore --source=HEAD --staged --worktree -- "$KEPT_FILE" 2>/dev/null \
+                    || git checkout HEAD -- "$KEPT_FILE" 2>/dev/null || true
+                done <<< "$KEPT_FILES"
+              fi
+
+              if git diff --cached --quiet; then
+                echo "ℹ️ 除保留路径外无变化，跳过提交: $BRANCH"
+                SKIPPED+=("$BRANCH")
+                git merge --abort 2>/dev/null || true
+                git reset --hard HEAD 2>/dev/null || true
+                continue
+              fi
+
+              if git commit --no-edit >/dev/null; then
+                echo "✅ 合并成功（已排除 .github、docs、fixtures、test/、.monkeycode、*.md）: $BRANCH"
+                SUCCESS+=("$BRANCH")
+              else
+                echo "❌ 提交失败: $BRANCH"
+                FAILED+=("$BRANCH")
+                git reset --hard HEAD 2>/dev/null || true
+              fi
+            done
+
+            echo "=============================================="
+            echo "合并结果汇总:"
+            if [ ${#SUCCESS[@]} -gt 0 ]; then
+              echo "✅ 成功合并的分支:"
+              for b in "${SUCCESS[@]}"; do echo "   - $b ${NOTES[$b]:-}"; done
+            fi
+            if [ ${#FAILED[@]} -gt 0 ]; then
+              echo "❌ 失败的分支:"
+              for b in "${FAILED[@]}"; do echo "   - $b ${NOTES[$b]:-}"; done
+            fi
+            if [ ${#SKIPPED[@]} -gt 0 ]; then
+              echo "ℹ️ 仅差 .github/docs/fixtures/test/、已跳过的分支:"
+              for b in "${SKIPPED[@]}"; do echo "   - $b ${NOTES[$b]:-}"; done
+            fi
+            if [ -n "$IGNORED" ]; then
+              echo "ℹ️ 按命名规则忽略、未参与合并的分支:"
+              printf '   - %s\n' $IGNORED
+            fi
+
+            for b in "${IGNORED_ARR[@]}"; do
+              NOTES["$b"]=""
+            done
+
+            write_summary
+            exit 0
+
+      - name: 保存合并结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-summary-${{ matrix.abi }}
+          path: ${{ runner.temp }}/merge-summary.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      # 版本、Tag 只算一次：arm64-v8a 算，另外两个 ABI 不算，结果通过 artifact 交给 upload-release。
+      - name: 读取版本、Tag 和预发布
+        id: meta
+        if: ${{ matrix.abi == 'arm64-v8a' }}
+        env:
+          INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import pathlib
+          import re
+
+          # 版本的唯一来源是 pubspec.yaml（`version: 0.9.5+2026112901`）。
+          version = ""
+          build = ""
+          with open("pubspec.yaml", encoding="utf-8") as file:
+              for line in file:
+                  if line.startswith("version:"):
+                      text = line.split(":", 1)[1].strip()
+                      match = re.match(r"^([0-9][0-9A-Za-z.\-]*?)(?:\+([0-9]+))?$", text)
+                      if match:
+                          version, build = match.group(1), match.group(2) or ""
+                      break
+
+          raw = os.environ.get("INPUT_TAG_NAME", "").strip()
+          tag = raw[1:] if raw[:1] in ("v", "V") else raw
+          if not tag:
+              tag = f"{version}-build{build}" if build else version
+
+          meta = {"tag": tag, "version": version, "build": build}
+          out_dir = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "release-meta"
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+          if os.environ.get("GITHUB_OUTPUT"):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  for key, value in meta.items():
+                      output.write(f"{key}={value}\n")
+          print(f"准备 Release: version={version}+{build} tag={tag}")
+          PY
+
+      - name: 保存版本与 Tag
+        if: ${{ matrix.abi == 'arm64-v8a' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/release-meta/meta.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 设置 Java 环境
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "17"
+          cache: gradle
+          # 只认 wrapper 与 lockfile，改别的 gradle 文件不整体作废缓存。
+          cache-dependency-path: |
+            android/gradle/wrapper/gradle-wrapper.properties
+            pubspec.lock
+
+      - name: 设置 Go 环境
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: |
+            core/go.sum
+            plugins/go_api/native/go.sum
+
+      - name: 设置 NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          link-to-sdk: true
+
+      - name: 设置 Flutter 环境
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: 写入签名与 SDK 路径
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+            echo "keystore 已写入 android/app/keystore.jks ($(stat -c%s android/app/keystore.jks) 字节)"
+          else
+            echo "::warning::没有配置 KEYSTORE_BASE64，release 将使用 debug 签名"
+          fi
+          {
+            echo "flutter.sdk=$FLUTTER_ROOT"
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+            echo "storePassword=${{ secrets.STORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}"
+            echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+          } > android/local.properties
+          grep -v -i password android/local.properties
+
+      # flutter build apk 不认 -x / --parallel 这类 gradle 参数，但 Gradle 会自动加载
+      # $GRADLE_USER_HOME/init.d 下的初始化脚本，于是"跳过哪些任务"就写在那里：
+      # 只跳过检查/静态分析类任务（lint、lintVital、单元测试），编译、打包、dex 一个不动。
+      - name: 配置 Gradle：跳过检查任务并记录每个任务的耗时
+        shell: bash
+        run: |
+          set -euo pipefail
+          GH="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$GH/init.d"
+          cat > "$GH/init.d/skip-checks.gradle" <<'GRADLE'
+          gradle.taskGraph.whenReady { graph ->
+            // lint 只做静态检查，测试本次不跑，二者都不产出 APK。
+            def skipNames = ['lint', 'test']
+            def skipPrefixes = ['lintVital', 'lintAnalyze', 'generateReleaseLint',
+              'checkKotlinGradlePluginConfigurationErrors']
+            def skipped = graph.allTasks.findAll { t ->
+              def n = t.name
+              skipNames.contains(n) || skipPrefixes.any { n.startsWith(it) }
+            }
+            skipped.each { it.enabled = false }
+            if (!skipped.isEmpty()) {
+              println "gradle 跳过 ${skipped.size()} 个任务: " + skipped.collect { "${it.project.path}:${it.name}" }.join(", ")
+            }
+          }
+          GRADLE
+          echo "初始化脚本已写入: $GH/init.d/skip-checks.gradle"
+
+          props="$GH/gradle.properties"
+          touch "$props"
+          for kv in "org.gradle.parallel=true" "org.gradle.warning.mode=all" \
+                    "org.gradle.console=plain" "org.gradle.logging.level=info"; do
+            grep -qxF "$kv" "$props" || echo "$kv" >> "$props"
+          done
+          tail -6 "$props"
+
+          # 每个任务的耗时：Gradle 自己不打，用 init 脚本挂 taskGraph 监听器，
+          # 构建结束时按耗时降序打印，含 SKIPPED / UP-TO-DATE / FAILED 标记。
+          cat > "$GH/init.d/ci-timing.gradle" <<'GRADLE'
+          import java.util.concurrent.ConcurrentHashMap
+
+          def ciStarts = new ConcurrentHashMap<String, Long>()
+          def ciMs = new ConcurrentHashMap<String, Long>()
+          def ciMark = new ConcurrentHashMap<String, String>()
+
+          gradle.taskGraph.beforeTask { task ->
+            ciStarts.put(task.path, System.currentTimeMillis())
+          }
+
+          gradle.taskGraph.afterTask { task, state ->
+            def started = ciStarts.remove(task.path)
+            if (started == null) {
+              return
+            }
+            def mark = state.failure != null ? 'FAILED' :
+              state.skipped ? 'SKIPPED' :
+              state.upToDate ? 'UP-TO-DATE' :
+              state.executed ? 'EXECUTED' : 'NO-OP'
+            ciMs.put(task.path, System.currentTimeMillis() - started)
+            ciMark.put(task.path, mark)
+          }
+
+          gradle.buildFinished { result ->
+            if (ciMs.isEmpty()) {
+              return
+            }
+            // SKIPPED/UP-TO-DATE 的“耗时”含排队等待，不是真实执行时间，
+            // 只对 EXECUTED 计时与排序，其余只报标记，避免把合计抬高。
+            def executed = ciMs.findAll { ciMark[it.key] == 'EXECUTED' }
+            def others = ciMs.findAll { ciMark[it.key] != 'EXECUTED' }
+            def rows = executed.entrySet().sort { a, b -> b.value <=> a.value }
+            def total = executed.values().sum()
+            println ''
+            println "========== Gradle 执行任务耗时（按耗时降序，共 ${rows.size()} 个，合计 ${String.format('%.1f', total / 1000.0)} s；另有 ${others.size()} 个跳过/未变化）=========="
+            rows.each { row ->
+              println String.format('%9.3f s  %-11s %s', row.value / 1000.0, ciMark[row.key], row.key)
+            }
+            others.keySet().sort().each { path ->
+              println String.format('%9s    %-11s %s', '-', ciMark[path], path)
+            }
+            println "Gradle 构建结果: ${result.failure == null ? 'SUCCESS' : 'FAILED'}"
+            println '=============================================='
+          }
+          GRADLE
+          echo "初始化脚本已写入: $GH/init.d/ci-timing.gradle"
+
+      - name: 获取依赖
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter pub get
+
+      - name: 打包 APK
+        env:
+          # CI runner 是一次性的，配置缓存存了也用不上；仓库里如果开 problems=fail
+          # 还会在构建结束时整条失败，这里显式关掉。本地构建不受影响。
+          GRADLE_OPTS: >-
+            -Dorg.gradle.configuration-cache=false
+            -Dandroid.builtInKotlin=false
+            -Dandroid.newDsl=false
+            -Dorg.gradle.logging.level=info
+            -Dorg.gradle.console=plain
+          CI_TARGET_ABI: ${{ matrix.abi }}
+        run: |
+          set -o pipefail
+          log="build-verbose-${{ matrix.abi }}.log"
+          : > "$log"
+          dart setup.dart android \
+            --arch ${{ matrix.arch }} \
+            --env stable \
+            -v \
+            2>&1 | tee -a "$log" \
+            | python3 -u -c 'import sys,time; s=time.time(); [sys.stdout.write("[+%6.0f s] %s" % (time.time()-s, line)) for line in iter(sys.stdin.readline, "")]'
+          build_status=${PIPESTATUS[0]:-0}
+          echo "构建结束，详细日志: $log ($(wc -l < "$log") 行)，退出码 $build_status"
+
+          # 依赖/SDK 组件的下载只在真正联网时才出现（info 级别的 "Downloading ..."）。
+          # 逐个打印会刷屏，这里只报总数、按主机聚合，再列出前 20 个，缓存没命中时一眼可见。
+          dl=$(mktemp)
+          grep -aoE 'Downloading (https?://[^ )"]+)' "$log" | sed 's/^Downloading //' | sort -u > "$dl" || true
+          dl_count=$(wc -l < "$dl" | tr -d ' ')
+          if [ "$dl_count" -gt 0 ]; then
+            echo "========== 本次构建下载了 $dl_count 个文件 =========="
+            awk -F/ '{print $3}' "$dl" | sort | uniq -c | sort -rn | sed 's/^/   /'
+            echo "   前 20 个:"
+            sed -n '1,20p' "$dl" | sed 's/^/   ⬇ /'
+          else
+            echo "========== 本次构建没有任何下载：依赖、SDK 组件均来自缓存/预装 =========="
+          fi
+          rm -f "$dl"
+          exit "$build_status"
+
+      # 校验打出来的包里有目标架构的库；混进别的架构只报警告（split 策略变了不该炸构建）。
+      - name: 校验 APK 架构
+        if: success()
+        shell: bash
+        run: |
+          set -uo pipefail
+          abi="${{ matrix.abi }}"
+          shopt -s nullglob
+          found=0
+          for apk in dist/*.apk; do
+            found=1
+            libs=$(unzip -l "$apk" | awk -F'lib/' '/ lib\//{print $2}' | cut -d/ -f1 | sort -u | tr '\n' ' ')
+            echo "$(basename "$apk"): ABI=[$libs]"
+            if ! printf '%s' "$libs" | grep -qw "$abi"; then
+              echo "::error::$(basename "$apk") 里没有 $abi 的原生库"
+              exit 1
+            fi
+            for a in $libs; do
+              if [ "$a" != "$abi" ]; then
+                echo "::warning::$(basename "$apk") 里混入了 $a 的原生库"
+              fi
+            done
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::dist/ 下没有 APK"
+            exit 1
+          fi
+
+      # 打出来的包统一改名：应用名-版本号-架构.apk，一眼能分出是哪个架构
+      - name: 重命名 APK（应用名-版本-架构）
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version: \([0-9][0-9A-Za-z.-]*\)+.*$/\1/p' pubspec.yaml)
+          [ -n "$ver" ] || ver=unknown
+          shopt -s nullglob
+          i=0
+          for f in dist/*.apk; do
+            i=$((i + 1))
+            suffix=""
+            [ "$i" -gt 1 ] && suffix="-$i"
+            mv -f "$f" "dist/FlClashX-${ver}-${{ matrix.abi }}${suffix}.apk"
+          done
+          ls -lh dist/*.apk
+
+      # Gradle 缓存里有一半是每次都能重新生成的临时状态（daemon、native 库、
+      # journal、workers），它们让缓存体积涨到 2 GB，却对下次构建没有帮助。
+      # 只由写缓存的 arm64 job 在 post-job 保存缓存之前清理。
+      - name: 清理 Gradle 缓存中的可再生成部分
+        if: always() && matrix.abi == 'arm64-v8a'
+        shell: bash
+        run: |
+          set -uo pipefail
+          GH="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          before=$(du -sm "$GH" 2>/dev/null | cut -f1)
+          rm -rf "$GH/daemon" "$GH/native" "$GH/workers" "$GH/notifications" "$GH/.tmp" || true
+          rm -rf "$GH"/caches/journal-1 || true
+          after=$(du -sm "$GH" 2>/dev/null | cut -f1)
+          echo "Gradle 缓存体积: ${before:-?} MB -> ${after:-?} MB"
+
+      - name: 上传 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifact-android-${{ matrix.abi }}
+          path: dist/*.apk
+          retention-days: 7
+          compression-level: 0
+
+  upload-release:
+    runs-on: ubuntu-latest
+    needs:
+      - build_clock
+      - build-android
+    permissions:
+      contents: write
+    steps:
+      - name: 下载所有构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: artifact-*
+          merge-multiple: true
+
+      - name: 下载版本与 Tag
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: release-meta
+
+      - name: 读取 arm64 算好的版本与 Tag
+        id: meta
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          data = json.load(open("release-meta/meta.json", encoding="utf-8"))
+          print(f"tag={data['tag']} version={data['version']} build={data['build']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for key in ("tag", "version", "build"):
+                  output.write(f"{key}={data[key]}\n")
+          PY
+
+      - name: 下载合并结果
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: merge-summary
+          pattern: merge-summary-*
+
+      # ====================== 构建 Release Body ======================
+      - name: 构建 Release Body
+        id: release_body
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_STARTED_AT: ${{ needs.build_clock.outputs.started_at }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > release_body.txt
+          import glob
+          import json
+          import os
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+
+          tag = os.environ["TAG"]
+
+          failed = set()
+          skipped = set()
+          success = set()
+          notes = {}
+          starts = []
+          for path in glob.glob("merge-summary/**/*.json", recursive=True):
+              try:
+                  with open(path, encoding="utf-8") as file:
+                      data = json.load(file)
+              except (OSError, ValueError):
+                  continue
+              failed.update(data.get("failed", []))
+              skipped.update(data.get("skipped", []))
+              success.update(data.get("success", []))
+              for name, note in (data.get("notes") or {}).items():
+                  if note:
+                      notes.setdefault(name, note)
+              if data.get("build_started_at"):
+                  starts.append(data["build_started_at"])
+
+          def parse_time(value):
+              try:
+                  return datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except (TypeError, ValueError):
+                  return None
+
+          start = parse_time(os.environ.get("BUILD_STARTED_AT", ""))
+          if start is None and starts:
+              start = min((parse_time(value) for value in starts), default=None)
+          if start is not None and start.tzinfo is None:
+              start = start.replace(tzinfo=timezone.utc)
+          now = datetime.now(timezone.utc)
+
+          def duration_text(seconds):
+              seconds = max(0, int(seconds))
+              if seconds >= 3600:
+                  return f"{seconds // 3600} 小时 {seconds % 3600 // 60} 分"
+              if seconds >= 60:
+                  return f"{seconds // 60} 分 {seconds % 60} 秒"
+              return f"{seconds} 秒"
+
+          local = now.astimezone(ZoneInfo("Asia/Shanghai"))
+          if start is None:
+              stamp = f"{local:%Y-%m-%d %H:%M:%S}（北京时间，构建耗时 未知）"
+          else:
+              stamp = f"{local:%Y-%m-%d %H:%M:%S}（北京时间，构建耗时 {duration_text((now - start).total_seconds())}）"
+
+          def branch_line(prefix, name):
+              note = notes.get(name, "").strip()
+              return f"  - {prefix} {name}" + (f" {note}" if note else "")
+
+          merge_lines = ["## 📜 合并说明"]
+          merge_lines.append("❌❌❌失败合并分支❗❗❗:")
+          merge_lines += [branch_line("❌🐞", name) for name in sorted(failed)] or ["  - 无"]
+          merge_lines.append("")
+          merge_lines.append("⚠️⚠️⚠️跳过合并分支:")
+          merge_lines += [branch_line("⏭️", name) for name in sorted(skipped)] or ["  - 无"]
+          merge_lines.append("")
+          merge_lines.append("🎉🎊🎯：成功合并分支:")
+          merge_lines += [branch_line("✅", name) for name in sorted(success)] or ["  - 无"]
+
+          lines = [f"# FlClashX {tag}", "", "### 📝 本次更新", "", f"时间:    {stamp}", ""]
+          lines += merge_lines
+          body = "\n".join(lines) + "\n"
+          print(body, end="")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write(body)
+          PY
+          echo "body_path=$(pwd)/release_body.txt" >> "$GITHUB_OUTPUT"
+
+      - name: 上传至 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.tag }}
+          name: v${{ steps.meta.outputs.tag }}
+          body_path: ${{ steps.release_body.outputs.body_path }}
+          prerelease: false
+          generate_release_notes: false
+          append_body: false
+          make_latest: true
+          fail_on_unmatched_files: false
+          files: dist/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.MY_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: 输出状态
+        if: always()
+        run: 'echo "✅ Release published with status: ${{ job.status }}"'
