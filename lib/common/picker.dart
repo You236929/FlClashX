@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:flutter/services.dart';
 
 class Picker {
@@ -67,14 +66,11 @@ class Picker {
     if (xFile == null) {
       return null;
     }
-    // Not through a throwaway MobileScannerController: disposing one clears
-    // the platform scan window of a scanner page that is still open.
-    final capture = await MobileScannerPlatform.instance.analyzeImage(
-      xFile.path,
-      formats: const [BarcodeFormat.qrCode],
-    );
+    // Decoding is pure Dart, so a still image needs no camera and no platform
+    // scan window that a scanner page may still be holding.
+    final barcodes = decodeQrImage(await xFile.readAsBytes());
     final url = profileUrlFromQrCodes(
-      capture?.barcodes.map((barcode) => barcode.rawValue) ?? const [],
+      barcodes.map((barcode) => barcode.rawValue),
     );
     if (url == null) {
       throw MessageException(currentAppLocalizations.pleaseUploadValidQrcode);

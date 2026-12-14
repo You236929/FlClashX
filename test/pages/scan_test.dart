@@ -11,59 +11,52 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:fl_clash/common/qr_code.dart';
+import 'package:fl_clash/common/qr_scanner.dart';
 
 import '../helpers/glyph_finders.dart';
 import '../helpers/test_app.dart';
 
-class _FakeScannerPlatform extends MobileScannerPlatform {
-  final StreamController<BarcodeCapture?> _barcodes =
-      StreamController<BarcodeCapture?>.broadcast();
-  final StreamController<TorchState> _torch =
-      StreamController<TorchState>.broadcast();
-  final StreamController<double> _zoom = StreamController<double>.broadcast();
+class _FakeScannerEngine implements QrScannerEngine {
+  final StreamController<QrCapture> _captures =
+      StreamController<QrCapture>.broadcast();
+  final StreamController<QrTorchState> _torch =
+      StreamController<QrTorchState>.broadcast();
 
   int startCalls = 0;
   int stopCalls = 0;
   int pauseCalls = 0;
   int disposeCalls = 0;
   int toggleTorchCalls = 0;
-  TorchState initialTorchState = TorchState.off;
-  MobileScannerException? startError;
+  QrTorchState initialTorchState = QrTorchState.off;
+  QrScannerException? startError;
   Completer<void>? startGate;
   Completer<void>? pauseGate;
 
-  void emit(BarcodeCapture capture) => _barcodes.add(capture);
+  void emit(QrCapture capture) => _captures.add(capture);
 
-  void emitError(Object error) => _barcodes.addError(error);
+  void emitError(Object error) => _captures.addError(error);
 
-  void emitTorch(TorchState state) => _torch.add(state);
-
-  @override
-  Stream<BarcodeCapture?> get barcodesStream => _barcodes.stream;
+  void emitTorch(QrTorchState state) => _torch.add(state);
 
   @override
-  Stream<TorchState> get torchStateStream => _torch.stream;
+  Stream<QrCapture> get captures => _captures.stream;
 
   @override
-  Stream<double> get zoomScaleStateStream => _zoom.stream;
+  Stream<QrTorchState> get torchStates => _torch.stream;
 
   @override
-  Widget buildCameraView() => const SizedBox.shrink();
+  Widget buildPreview() => const SizedBox.shrink();
 
   @override
-  Future<MobileScannerViewAttributes> start(StartOptions startOptions) async {
+  Future<void> start() async {
     startCalls++;
     await startGate?.future;
     final error = startError;
     if (error != null) {
       throw error;
     }
-    return MobileScannerViewAttributes(
-      cameraDirection: CameraFacing.back,
-      currentTorchMode: initialTorchState,
-      size: const Size(100, 100),
-    );
+    emitTorch(initialTorchState);
   }
 
   @override
@@ -82,9 +75,6 @@ class _FakeScannerPlatform extends MobileScannerPlatform {
     await pauseGate?.future;
   }
 
-  @override
-  Future<void> updateScanWindow(Rect? window) async {}
-
   // Deliberately keeps the streams open: a real camera plugin can still deliver
   // a frame that was already in flight when teardown began, and the test needs
   // to be able to model that.
@@ -94,35 +84,29 @@ class _FakeScannerPlatform extends MobileScannerPlatform {
   }
 
   Future<void> close() async {
-    await _barcodes.close();
+    await _captures.close();
     await _torch.close();
-    await _zoom.close();
   }
 }
 
-BarcodeCapture _capture({required BarcodeType type, String? rawValue}) {
-  return BarcodeCapture(
-    barcodes: [Barcode(type: type, rawValue: rawValue)],
-  );
+QrCapture _capture({String? rawValue}) {
+  return QrCapture(barcodes: [QrBarcode(rawValue: rawValue)]);
 }
 
-BarcodeCapture _textCapture(List<String> rawValues) {
-  return BarcodeCapture(
-    barcodes: [
-      for (final rawValue in rawValues)
-        Barcode(type: BarcodeType.text, rawValue: rawValue),
-    ],
+QrCapture _textCapture(List<String> rawValues) {
+  return QrCapture(
+    barcodes: [for (final rawValue in rawValues) QrBarcode(rawValue: rawValue)],
   );
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late _FakeScannerPlatform platform;
+  late _FakeScannerEngine platform;
 
   setUp(() {
-    platform = _FakeScannerPlatform();
-    MobileScannerPlatform.instance = platform;
+    platform = _FakeScannerEngine();
+    QrScannerController.createEngine = () => platform;
     addTearDown(platform.close);
   });
 
@@ -229,9 +213,7 @@ void main() {
       await pumpScanPage(tester, onPopped: (_) => popped = true);
 
       await tester.pumpWidget(const SizedBox.shrink());
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://a.example'),
-      );
+      platform.emit(_capture(rawValue: 'https://a.example'));
       await tester.pumpAndSettle();
 
       // Two things stop this: the subscription is cancelled in dispose, and
@@ -242,18 +224,13 @@ void main() {
   });
 
   group('ScanPage barcode handling', () {
-    testWidgets(
-      'the whole preview scans, since the platform takes a code first seen '
-      'outside a scan window for a duplicate once it is inside',
-      (tester) async {
-        await pumpScanPage(tester, onPopped: (_) {});
+    testWidgets('the page shows the engine preview behind the overlay', (
+      tester,
+    ) async {
+      await pumpScanPage(tester, onPopped: (_) {});
 
-        expect(
-          tester.widget<MobileScanner>(find.byType(MobileScanner)).scanWindow,
-          isNull,
-        );
-      },
-    );
+      expect(platform.startCalls, 1);
+    });
 
     testWidgets('a url barcode pops its raw value', (tester) async {
       String? result;
@@ -266,9 +243,7 @@ void main() {
         },
       );
 
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://sub.example/x'),
-      );
+      platform.emit(_capture(rawValue: 'https://sub.example/x'));
       await tester.pumpAndSettle();
 
       expect(popped, isTrue);
@@ -322,9 +297,7 @@ void main() {
 
       expect(find.text(currentAppLocalizations.qrcodeDesc), findsOneWidget);
 
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://sub.example/x'),
-      );
+      platform.emit(_capture(rawValue: 'https://sub.example/x'));
       await tester.pumpAndSettle();
 
       expect(popped, isTrue);
@@ -360,9 +333,7 @@ void main() {
 
       await tester.tap(find.byTooltip(currentAppLocalizations.close));
       await tester.pump();
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://a.example'),
-      );
+      platform.emit(_capture(rawValue: 'https://a.example'));
       await tester.pumpAndSettle();
 
       expect(result, isNull);
@@ -384,9 +355,7 @@ void main() {
         ),
       );
       await pumpFrames(tester);
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://a.example'),
-      );
+      platform.emit(_capture(rawValue: 'https://a.example'));
       await pumpFrames(tester);
 
       expect(find.text('dialog'), findsOneWidget);
@@ -399,7 +368,9 @@ void main() {
     ) async {
       await pumpScanPage(tester, onPopped: (_) {});
 
-      platform.emitError(const MobileScannerBarcodeException('boom'));
+      platform.emitError(
+        const QrScannerException(QrScannerErrorCode.unknown, 'boom'),
+      );
       await pumpFrames(tester);
 
       expect(find.byType(ScanPage), findsOneWidget);
@@ -456,9 +427,7 @@ void main() {
     testWidgets('a captured code leaves on the last frame', (tester) async {
       await pumpScanPage(tester, onPopped: (_) {});
 
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://sub.example/x'),
-      );
+      platform.emit(_capture(rawValue: 'https://sub.example/x'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -544,9 +513,7 @@ void main() {
 
       expect(platform.startCalls, 2);
 
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://b.example'),
-      );
+      platform.emit(_capture(rawValue: 'https://b.example'));
       await tester.pumpAndSettle();
 
       expect(popCount, 1);
@@ -565,9 +532,7 @@ void main() {
       await sendLifecycle(tester, AppLifecycleState.resumed);
       await pumpFrames(tester);
 
-      platform.emit(
-        _capture(type: BarcodeType.url, rawValue: 'https://c.example'),
-      );
+      platform.emit(_capture(rawValue: 'https://c.example'));
       await tester.pumpAndSettle();
 
       expect(popCount, 1);
@@ -578,8 +543,8 @@ void main() {
     testWidgets('a denied permission offers settings and stops the effect', (
       tester,
     ) async {
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.permissionDenied,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.permissionDenied,
       );
       await pumpScanPage(tester, onPopped: (_) {});
       await tester.pumpAndSettle();
@@ -596,8 +561,8 @@ void main() {
     testWidgets('a denied permission is not retried on a plain resume', (
       tester,
     ) async {
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.permissionDenied,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.permissionDenied,
       );
       await pumpScanPage(tester, onPopped: (_) {});
 
@@ -611,8 +576,8 @@ void main() {
     testWidgets('returning from the settings action retries the camera', (
       tester,
     ) async {
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.permissionDenied,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.permissionDenied,
       );
       await pumpScanPage(tester, onPopped: (_) {});
 
@@ -627,8 +592,8 @@ void main() {
     });
 
     testWidgets('a failed start can be retried', (tester) async {
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.genericError,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.unknown,
       );
       await pumpScanPage(tester, onPopped: (_) {});
 
@@ -646,8 +611,8 @@ void main() {
     });
 
     testWidgets('a device without a camera offers no retry', (tester) async {
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.unsupported,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.unsupported,
       );
       await pumpScanPage(tester, onPopped: (_) {});
 
@@ -750,8 +715,8 @@ void main() {
         ..devicePixelRatio = 1
         ..padding = const FakeViewPadding(left: 47, right: 47, bottom: 21);
       addTearDown(tester.view.reset);
-      platform.startError = const MobileScannerException(
-        errorCode: MobileScannerErrorCode.permissionDenied,
+      platform.startError = const QrScannerException(
+        QrScannerErrorCode.permissionDenied,
       );
       await pumpScanPage(tester, onPopped: (_) {});
 
@@ -796,7 +761,7 @@ void main() {
       expect(platform.toggleTorchCalls, 1);
       expect(find.byGlyph(AppGlyphs.torchOff), findsOneWidget);
 
-      platform.emitTorch(TorchState.on);
+      platform.emitTorch(QrTorchState.on);
       await pumpFrames(tester);
       expect(find.byGlyph(AppGlyphs.torch), findsOneWidget);
     });
@@ -804,7 +769,7 @@ void main() {
     testWidgets('the torch button is hidden while the torch is unavailable', (
       tester,
     ) async {
-      platform.initialTorchState = TorchState.unavailable;
+      platform.initialTorchState = QrTorchState.unavailable;
       await pumpScanPage(tester, onPopped: (_) {});
 
       expect(

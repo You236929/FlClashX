@@ -11,7 +11,6 @@ import 'package:fl_clash/ui/ui.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 
 const _systemUiOverlayStyle = SystemUiOverlayStyle(
   statusBarColor: Colors.transparent,
@@ -44,11 +43,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
         WidgetsBindingObserver,
         SingleTickerProviderStateMixin,
         RouteSettledMixin<ScanPage> {
-  final _controller = MobileScannerController(
-    autoStart: false,
-    detectionSpeed: DetectionSpeed.noDuplicates,
-    formats: const [BarcodeFormat.qrCode],
-  );
+  final _controller = QrScannerController();
 
   late final AnimationController _effectController = AnimationController(
     vsync: this,
@@ -57,7 +52,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
 
   final _invalidHint = ValueNotifier<bool>(false);
 
-  StreamSubscription<BarcodeCapture>? _subscription;
+  StreamSubscription<QrCapture>? _subscription;
   Timer? _invalidHintTimer;
   Future<void>? _starting;
   bool _disableAnimations = false;
@@ -71,7 +66,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _controller.addListener(_syncEffect);
-    _subscription = _controller.barcodes.listen(
+    _subscription = _controller.captures.listen(
       _handleCapture,
       onError: _handleDetectError,
     );
@@ -106,13 +101,17 @@ class _ScanPageState extends ConsumerState<ScanPage>
   // the first start is still pending, and a second `start` would throw.
   Future<void> _start() async {
     final state = _controller.value;
-    if (_leaving || !routeSettled || state.isStarting || state.isRunning) {
+    if (_leaving ||
+        !routeSettled ||
+        _starting != null ||
+        state.isStarting ||
+        state.isRunning) {
       return;
     }
     final starting = _starting = _controller.start();
     try {
       await starting;
-    } on MobileScannerException catch (error) {
+    } on QrScannerException catch (error) {
       if (mounted) {
         commonPrint.log(
           'Failed to start the scanner: ${compactError(error)}',
@@ -152,7 +151,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
     return true;
   }
 
-  void _handleCapture(BarcodeCapture capture) {
+  void _handleCapture(QrCapture capture) {
     if (_leaving || !mounted || capture.barcodes.isEmpty) {
       return;
     }
@@ -235,7 +234,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
         // system dialog as soon as the user dismisses it.
         final denied =
             _controller.value.error?.errorCode ==
-            MobileScannerErrorCode.permissionDenied;
+            QrScannerErrorCode.permissionDenied;
         final restart = !denied || _restartAfterSettings;
         _restartAfterSettings = false;
         if (restart) {
@@ -260,7 +259,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
         child: AnnotatedRegion<SystemUiOverlayStyle>(
           value: _systemUiOverlayStyle,
           sized: false,
-          child: ValueListenableBuilder<MobileScannerState>(
+          child: ValueListenableBuilder<QrScannerState>(
             valueListenable: _controller,
             builder: (context, state, child) => CommonPopScope(
               onPop: state.isRunning || state.isStarting ? _handlePop : null,
@@ -282,14 +281,9 @@ class _ScanPageState extends ConsumerState<ScanPage>
                   );
                   return Stack(
                     children: [
+                      Positioned.fill(child: _controller.buildPreview()),
                       Positioned.fill(
-                        child: MobileScanner(
-                          controller: _controller,
-                          errorBuilder: (_, _) => const SizedBox.shrink(),
-                        ),
-                      ),
-                      Positioned.fill(
-                        child: ValueListenableBuilder<MobileScannerState>(
+                        child: ValueListenableBuilder<QrScannerState>(
                           valueListenable: _controller,
                           builder: (context, state, _) => AnimatedOpacity(
                             opacity:
@@ -307,7 +301,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
                         ),
                       ),
                       Positioned.fill(
-                        child: ValueListenableBuilder<MobileScannerState>(
+                        child: ValueListenableBuilder<QrScannerState>(
                           valueListenable: _controller,
                           builder: (context, state, _) {
                             final error = state.error;
@@ -447,7 +441,7 @@ class _ScanPageState extends ConsumerState<ScanPage>
     unawaited(_subscription?.cancel());
     _subscription = null;
     _controller.removeListener(_syncEffect);
-    unawaited(_controller.dispose());
+    _controller.dispose();
     _effectController.dispose();
     _invalidHint.dispose();
     super.dispose();
@@ -598,7 +592,7 @@ class _ScannerError extends StatelessWidget {
     required this.onOpenSettings,
   });
 
-  final MobileScannerErrorCode errorCode;
+  final QrScannerErrorCode errorCode;
   final VoidCallback onRetry;
   final VoidCallback onOpenSettings;
 
@@ -606,7 +600,7 @@ class _ScannerError extends StatelessWidget {
   Widget build(BuildContext context) {
     final appLocalizations = context.appLocalizations;
     final status = switch (errorCode) {
-      MobileScannerErrorCode.permissionDenied => NullStatus(
+      QrScannerErrorCode.permissionDenied => NullStatus(
         label: appLocalizations.cameraPermissionRequired,
         description: appLocalizations.cameraPermissionDesc,
         illustration: NullStatusIllustration.permission,
@@ -617,7 +611,7 @@ class _ScannerError extends StatelessWidget {
           onPressed: onOpenSettings,
         ),
       ),
-      MobileScannerErrorCode.unsupported => NullStatus(
+      QrScannerErrorCode.unsupported => NullStatus(
         label: appLocalizations.cameraUnavailable,
         illustration: NullStatusIllustration.camera,
       ),
@@ -654,19 +648,18 @@ class _ScannerError extends StatelessWidget {
 class _TorchButton extends StatelessWidget {
   const _TorchButton({required this.controller});
 
-  final MobileScannerController controller;
+  final QrScannerController controller;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = context.colorScheme;
     final glass = TonalButtonTheme.glassOf(context);
-    return ValueListenableBuilder<MobileScannerState>(
+    return ValueListenableBuilder<QrScannerState>(
       valueListenable: controller,
       builder: (context, state, _) {
-        final torchState = state.torchState;
-        final available = torchState != TorchState.unavailable;
-        final lit =
-            torchState == TorchState.on || torchState == TorchState.auto;
+        final torchState = state.torch;
+        final available = torchState != QrTorchState.unavailable;
+        final lit = torchState == QrTorchState.on;
         return ActivateBox(
           active: available,
           child: AnimatedOpacity(
@@ -684,11 +677,7 @@ class _TorchButton extends StatelessWidget {
                 ).merge(focusRingStyle(colorScheme, standsOff: lit && !glass)),
                 onPressed: controller.toggleTorch,
                 icon: const GlyphIcon(AppGlyphs.torchOff),
-                selectedIcon: GlyphIcon(
-                  torchState == TorchState.auto
-                      ? AppGlyphs.torchAuto
-                      : AppGlyphs.torch,
-                ),
+                selectedIcon: const GlyphIcon(AppGlyphs.torch),
               ),
             ),
           ),
