@@ -200,6 +200,19 @@ class App {
     });
   }
 
+  /// Android only: the camera plugin asks for the permission on its own, but
+  /// only while it builds a controller, which is after CameraX has already
+  /// reported the camera list. Asking here keeps a fresh install from seeing an
+  /// empty list.
+  Future<bool?> requestCameraPermission() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await methodChannel.invokeMethod<bool>('requestCameraPermission');
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   Future<bool?> openAppSettings() async {
     if (!Platform.isAndroid) return false;
     return methodChannel.invokeMethod<bool>('openAppSettings');

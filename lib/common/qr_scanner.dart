@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:camera/camera.dart';
 import 'package:fl_clash/common/qr_code.dart';
+import 'package:fl_clash/plugins/app.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -115,6 +116,15 @@ class CameraQrScannerEngine implements QrScannerEngine {
       } on CameraException catch (error) {
         await _release();
         throw _mapError(error);
+      }
+    }
+    // CameraX lists no camera at all until the permission is granted, so the
+    // permission is asked for before the list is read: otherwise a fresh
+    // install looks like a device without a camera.
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final granted = await app?.requestCameraPermission();
+      if (granted == false) {
+        throw const QrScannerException(QrScannerErrorCode.permissionDenied);
       }
     }
     final List<CameraDescription> cameras;

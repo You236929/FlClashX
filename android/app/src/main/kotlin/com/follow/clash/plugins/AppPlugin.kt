@@ -75,6 +75,8 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
     private val requestInstalledAppsCallback = PendingCallback<Boolean>()
 
     private val requestLocalNetworkCallback = PendingCallback<Boolean>()
+
+    private val requestCameraCallback = PendingCallback<Boolean>()
     private var apkInstallResult: Result? = null
 
     private var isRequestingNotificationPermission = false
@@ -192,6 +194,10 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
 
             "requestLocalNetworkPermission" -> {
                 requestLocalNetworkPermission { granted -> result.success(granted) }
+            }
+
+            "requestCameraPermission" -> {
+                requestCameraPermission { granted -> result.success(granted) }
             }
 
             "getPackageIcon" -> {
@@ -417,6 +423,36 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         )
     }
 
+    // The camera plugin asks for the permission itself, but only once it builds a
+    // controller, and CameraX reports no cameras at all before that. The scanner
+    // asks first so a brand new install can still open the camera.
+    private fun requestCameraPermission(callback: (Boolean) -> Unit) = onMainThread {
+        requestCameraCallback.replace(callback, supersededValue = false)
+        val activity = activity
+        if (hasCameraPermission()) {
+            invokeRequestCameraCallback(true)
+            return@onMainThread
+        }
+        if (activity == null) {
+            invokeRequestCameraCallback(false)
+            return@onMainThread
+        }
+        ActivityCompat.requestPermissions(
+            activity,
+            arrayOf(Manifest.permission.CAMERA),
+            CAMERA_PERMISSION_REQUEST_CODE,
+        )
+    }
+
+    private fun hasCameraPermission(): Boolean = ContextCompat.checkSelfPermission(
+        GlobalState.application,
+        Manifest.permission.CAMERA,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    private fun invokeRequestCameraCallback(granted: Boolean) {
+        requestCameraCallback.resolve(granted)
+    }
+
     private fun invokeRequestInstalledAppsCallback(granted: Boolean) {
         if (granted) {
             packageResolver.invalidate()
@@ -583,6 +619,14 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             true
         }
 
+        CAMERA_PERMISSION_REQUEST_CODE -> {
+            invokeRequestCameraCallback(
+                grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED,
+            )
+            true
+        }
+
         LOCAL_NETWORK_PERMISSION_REQUEST_CODE -> {
             skipLocalNetworkPermissionRequest = true
             invokeRequestLocalNetworkCallback(
@@ -602,5 +646,6 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
         const val INSTALLED_APPS_PERMISSION_REQUEST_CODE = 1003
         const val LOCAL_NETWORK_PERMISSION_REQUEST_CODE = 1004
         const val APP_UPDATE_REQUEST_CODE = 1005
+        const val CAMERA_PERMISSION_REQUEST_CODE = 1006
     }
 }
