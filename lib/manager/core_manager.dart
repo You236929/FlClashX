@@ -145,8 +145,37 @@ class _CoreContainerState extends ConsumerState<CoreManager>
     ref.listenManual(coreStatusProvider, (prev, next) {
       if (next == CoreStatus.connected && prev != CoreStatus.connected) {
         _syncLogStream();
+        _syncRequestTrafficWatch();
       }
     }, fireImmediately: true);
+    ref.listenManual(
+      appVisibleProvider,
+      (prev, next) {
+        if (prev != next) {
+          _syncRequestTrafficWatch();
+        }
+      },
+      fireImmediately: true,
+    );
+  }
+
+  /// The per-second request reports only feed the connection list, so the
+  /// Core stops them while that list cannot be seen.
+  void _syncRequestTrafficWatch() {
+    if (ref.read(coreStatusProvider) != CoreStatus.connected) {
+      return;
+    }
+    unawaited(
+      _core
+          .watchRequestTraffic(ref.read(appVisibleProvider))
+          .catchError((Object error) {
+            commonPrint.log(
+              'watchRequestTraffic failed: ${compactError(error)}',
+              logLevel: coreFailureLogLevel(error),
+            );
+            return null;
+          }),
+    );
   }
 
   void _syncLogStream() {

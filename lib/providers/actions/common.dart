@@ -68,7 +68,9 @@ class CommonAction extends _$CommonAction {
     });
   }
 
-  Future<void> updateTraffic() async {
+  /// [includeTotal] stays false while no window shows the totals, so a tray
+  /// title costs one IPC per beat instead of two.
+  Future<void> updateTraffic({bool includeTotal = true}) async {
     if (_isUpdatingTraffic) {
       return;
     }
@@ -77,10 +79,13 @@ class CommonAction extends _$CommonAction {
       final onlyStatisticsProxy = ref.read(
         appSettingProvider.select((state) => state.onlyStatisticsProxy),
       );
-      final [traffic, totalTraffic] = await Future.wait([
+      final samples = await Future.wait([
         _readTraffic(() => _core.getTraffic(onlyStatisticsProxy)),
-        _readTraffic(() => _core.getTotalTraffic(onlyStatisticsProxy)),
+        if (includeTotal)
+          _readTraffic(() => _core.getTotalTraffic(onlyStatisticsProxy)),
       ]);
+      final traffic = samples.first;
+      final totalTraffic = samples.length > 1 ? samples[1] : null;
       if (traffic != null) {
         ref.read(trafficsProvider.notifier).addTraffic(traffic);
       }

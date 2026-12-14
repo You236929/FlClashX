@@ -146,14 +146,21 @@ class SetupAction extends _$SetupAction {
 
   void _refreshRunningState() {
     final startTime = _startTime;
+    // A hidden window shows neither the totals nor the uptime, but the macOS
+    // tray title still needs the live speed.
+    final visible = ref.read(appVisibleProvider);
     unawaited(
-      ref.read(commonActionProvider.notifier).updateTraffic().whenComplete(() {
-        if (ref.mounted &&
-            identical(_startTime, startTime) &&
-            _isTrafficShown) {
-          _updateRunTime();
-        }
-      }),
+      ref
+          .read(commonActionProvider.notifier)
+          .updateTraffic(includeTotal: visible)
+          .whenComplete(() {
+            if (ref.mounted &&
+                identical(_startTime, startTime) &&
+                visible &&
+                _isTrafficShown) {
+              _updateRunTime();
+            }
+          }),
     );
   }
 

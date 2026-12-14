@@ -307,6 +307,7 @@ func SetEventListener(listener func([]byte)) {
 	eventListenerLock.Unlock()
 	if listener == nil {
 		stopRouteWatch()
+		stopRequestTrafficWatch()
 	}
 }
 

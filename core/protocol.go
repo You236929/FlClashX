@@ -65,6 +65,7 @@ const (
 	compileRuleSetMethod           CoreMethod = "compileRuleSet"
 	clearEffectMethod              CoreMethod = "clearEffect"
 	watchRouteMethod               CoreMethod = "watchRoute"
+	watchRequestTrafficMethod      CoreMethod = "watchRequestTraffic"
 	checkRoutesMethod              CoreMethod = "checkRoutes"
 )
 

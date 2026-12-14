@@ -12,12 +12,28 @@ mixin TrafficBeatMixin<T extends ConsumerStatefulWidget> on ConsumerState<T> {
   static const _lapse = Duration(milliseconds: 1500);
 
   var _active = true;
+  var _visible = true;
   VoidCallback? _pending;
   Timer? _fallback;
+
+  bool get _canShow => _active && _visible;
 
   @override
   void initState() {
     super.initState();
+    _visible = ref.read(appVisibleProvider);
+    // A hidden window or a backgrounded app paints nothing, so the counts
+    // wait for the frame that shows them again.
+    ref.listenManual(appVisibleProvider, (_, visible) {
+      if (visible == _visible) return;
+      _visible = visible;
+      if (visible) {
+        _showPending();
+      } else {
+        _fallback?.cancel();
+        _fallback = null;
+      }
+    });
     ref.listenManual(trafficsProvider, (_, _) => _showPending());
     ref.listenManual(runTimeProvider.select((value) => value == null), (
       _,
@@ -29,7 +45,7 @@ mixin TrafficBeatMixin<T extends ConsumerStatefulWidget> on ConsumerState<T> {
 
   void showOnTrafficBeat(VoidCallback show, {bool immediately = false}) {
     _pending = show;
-    if (!_active) return;
+    if (!_canShow) return;
     if (immediately) {
       _showPending();
       return;
@@ -43,7 +59,7 @@ mixin TrafficBeatMixin<T extends ConsumerStatefulWidget> on ConsumerState<T> {
   void _showPending() {
     _fallback?.cancel();
     _fallback = null;
-    if (!_active || !mounted) return;
+    if (!_canShow || !mounted) return;
     final show = _pending;
     _pending = null;
     show?.call();

@@ -1281,7 +1281,13 @@ seen. There are three levels of gating:
 - `appVisibleProvider` is false while the desktop window is hidden or the Android activity is in the background
   (`hidden`, `paused`, `detached`). `AppStateManager` writes it. The one-second run-time and traffic ticker in
   `SetupAction` follows it. The macOS menu bar title is the exception: it shows the traffic while the window is
-  hidden. `RouteTracker` and `RoutedProbe` follow it too, as described under Route Consistency.
+  hidden, so a beat there costs one `getTraffic` and leaves the totals and the run time, which only the hidden window
+  draws, alone. `RouteTracker` and `RoutedProbe` follow it too, as described under Route Consistency.
+- The Core's request traffic watch follows the same signal through `watchRequestTraffic`: `false` stops the one-second
+  ticker and drops every tracked connection, `true` seeds the ticker from the manager's live connections. The desktop
+  core has no listener to lose, so it depends on this watch; a cleared event listener releases it as well, the way it
+  releases `watchRoute`. The counts in the dashboard draw on the same frame gate, so a hidden window holds its
+  `setState` until it is seen again.
 - `ActivePollingMixin` is stricter for per-widget polls such as connections and memory. It polls only while the app is
   `resumed`, its home page is the current one, and no opaque route covers its page: the overlay turns tickers off on a
   covered page once the route over it has finished moving in, and the mixin follows `TickerMode`.

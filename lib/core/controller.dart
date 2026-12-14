@@ -243,6 +243,10 @@ class CoreController {
     return _interface.watchRoute(watch);
   }
 
+  Future<bool?> watchRequestTraffic(bool watch) {
+    return _interface.watchRequestTraffic(watch);
+  }
+
   Future<RouteCheck?> checkRoutes(CheckRoutesParams params) {
     return _interface.checkRoutes(params);
   }

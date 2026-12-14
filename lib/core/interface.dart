@@ -72,6 +72,8 @@ mixin CoreInterface {
 
   Future<RouteSnapshot?> watchRoute(bool watch);
 
+  Future<bool?> watchRequestTraffic(bool watch);
+
   Future<RouteCheck?> checkRoutes(CheckRoutesParams params);
 
   Future<bool> startListener();
@@ -437,6 +439,14 @@ abstract class CoreHandlerInterface with CoreInterface {
       arguments: watch,
     );
     return data == null ? null : RouteSnapshot.fromJson(data);
+  }
+
+  @override
+  Future<bool?> watchRequestTraffic(bool watch) async {
+    return _invokeMethod<bool>(
+      method: CoreMethod.watchRequestTraffic,
+      arguments: watch,
+    );
   }
 
   @override

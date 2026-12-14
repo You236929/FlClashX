@@ -205,6 +205,7 @@ var methodHandlers = map[CoreMethod]methodHandler{
 	changeProxyMethod:              withArguments(handleChangeProxy),
 	asyncTestDelayMethod:           withArguments(handleTestDelay),
 	watchRouteMethod:               watchRouteHandler,
+	watchRequestTrafficMethod:      watchRequestTrafficHandler,
 	checkRoutesMethod:              withArguments(handleCheckRoutes),
 	probeMethod:                    withArguments(handleProbe),
 	outboundIpMethod:               withArguments(handleOutboundIp),
@@ -234,6 +235,14 @@ func watchRouteHandler(call *MethodCall) (any, error) {
 		return nil, err
 	}
 	return handleWatchRoute(watch, call.seq), nil
+}
+
+func watchRequestTrafficHandler(call *MethodCall) (any, error) {
+	watch, err := decodeArguments[bool](call)
+	if err != nil {
+		return nil, err
+	}
+	return handleWatchRequestTraffic(watch, call.seq), nil
 }
 
 func registerMethod(method CoreMethod, handler methodHandler) {

@@ -138,3 +138,29 @@ func TestRequestTrafficGivesUpOnAClosedRequestItCannotReport(t *testing.T) {
 		t.Fatal("a closed request outlived its retries")
 	}
 }
+
+func TestRequestTrafficHoldsNothingWhileTheHostIsNotWatching(t *testing.T) {
+	tracker := newPipeTracker(t)
+	watch := requestTrafficWatch{requests: map[string]*watchedRequest{}}
+	watch.paused = true
+
+	if watch.add(tracker) {
+		t.Fatal("a paused watch started its ticker")
+	}
+	if len(watch.requests) != 0 {
+		t.Fatalf("a paused watch kept %d requests", len(watch.requests))
+	}
+
+	watch.paused = false
+	if !watch.add(tracker) {
+		t.Fatal("the resumed watch did not start")
+	}
+	if changed, watching := collectDelivered(&watch, func(string) bool { return true }); len(changed) != 0 || !watching {
+		t.Fatalf("resumed request: changed %v, watching %v", changed, watching)
+	}
+
+	watch.pauseLocked()
+	if !watch.paused || watch.running || len(watch.requests) != 0 {
+		t.Fatalf("pause left paused %v, running %v, %d requests", watch.paused, watch.running, len(watch.requests))
+	}
+}
