@@ -15,7 +15,7 @@ internal class AppUpdateException(val code: String) : Exception()
 
 @Suppress("DEPRECATION")
 internal object AndroidAppUpdate {
-    private const val PACKAGE_NAME = "com.follow.clash"
+    private const val PACKAGE_NAME = "com.follow.flclashx.you"
     private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
 
     private fun authority(context: Context) = "${context.packageName}.app-updates"
