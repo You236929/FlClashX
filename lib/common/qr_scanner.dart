@@ -383,7 +383,13 @@ class QrScannerController extends ValueNotifier<QrScannerState> {
 
   Stream<QrCapture> get captures => _engine.captures;
 
-  Widget buildPreview() => _engine.buildPreview();
+  /// The page mounts the preview as a static child of its `Scaffold`, so this
+  /// listens for itself: the engine has nothing to show until the camera is
+  /// initialized, and nothing would rebuild otherwise.
+  Widget buildPreview() => ValueListenableBuilder<QrScannerState>(
+    valueListenable: this,
+    builder: (context, state, _) => _engine.buildPreview(),
+  );
 
   Future<void> start() async {
     if (value.isStarting || value.isRunning) {

@@ -46,7 +46,7 @@ class _FakeScannerEngine implements QrScannerEngine {
   Stream<QrTorchState> get torchStates => _torch.stream;
 
   @override
-  Widget buildPreview() => const SizedBox.shrink();
+  Widget buildPreview() => const SizedBox(key: ValueKey('preview'));
 
   @override
   Future<void> start() async {
@@ -230,6 +230,7 @@ void main() {
       await pumpScanPage(tester, onPopped: (_) {});
 
       expect(platform.startCalls, 1);
+      expect(find.byKey(const ValueKey('preview')), findsOneWidget);
     });
 
     testWidgets('a url barcode pops its raw value', (tester) async {
